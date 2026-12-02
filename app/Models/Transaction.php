@@ -6,6 +6,7 @@ use App\Enums\BookingStatus;
 use App\Enums\Category;
 use App\Enums\PaymentMethod;
 use App\Enums\Subcategory;
+use App\Support\BudgetSpread;
 use Database\Factories\TransactionFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Builder;
@@ -20,6 +21,10 @@ use Illuminate\Support\Carbon;
  * database as the bank row. Budgets, monthly overviews and the transaction
  * list count a split only through its children. A parent returns to the inbox
  * when needs_review is set again, for example after the bank amount changes.
+ *
+ * budget_spread_daily and budget_spread_start change only how a row counts
+ * in the food budget (see BudgetSpread). Both are set, or neither. The row
+ * keeps its date, amount and category everywhere else.
  *
  * @property int $id
  * @property int $user_id
@@ -37,10 +42,12 @@ use Illuminate\Support\Carbon;
  * @property int|null $bank_account_id
  * @property BookingStatus|null $booking_status
  * @property string|null $dedupe_key
+ * @property string|null $budget_spread_daily
+ * @property Carbon|null $budget_spread_start
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  */
-#[Fillable(['user_id', 'parent_id', 'booked_on', 'amount', 'category', 'subcategory', 'payee', 'payment_method', 'note', 'exclude_from_budget', 'needs_review', 'external_id', 'bank_account_id', 'booking_status', 'dedupe_key'])]
+#[Fillable(['user_id', 'parent_id', 'booked_on', 'amount', 'category', 'subcategory', 'payee', 'payment_method', 'note', 'exclude_from_budget', 'needs_review', 'external_id', 'bank_account_id', 'booking_status', 'dedupe_key', 'budget_spread_daily', 'budget_spread_start'])]
 class Transaction extends Model
 {
     /** @use HasFactory<TransactionFactory> */
@@ -60,7 +67,14 @@ class Transaction extends Model
             'exclude_from_budget' => 'boolean',
             'needs_review' => 'boolean',
             'booking_status' => BookingStatus::class,
+            'budget_spread_daily' => 'decimal:2',
+            'budget_spread_start' => 'date:Y-m-d',
         ];
+    }
+
+    public function budgetSpread(): ?BudgetSpread
+    {
+        return BudgetSpread::for($this);
     }
 
     /**
