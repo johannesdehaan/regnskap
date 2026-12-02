@@ -28,6 +28,12 @@ new #[Title('Transaksjoner')] class extends Component
     #[Url]
     public string $search = '';
 
+    public ?int $spreadId = null;
+
+    public string $spreadDaily = '';
+
+    public string $spreadStart = '';
+
     public function mount(): void
     {
         $this->authorize('viewAny', Transaction::class);
@@ -108,6 +114,51 @@ new #[Title('Transaksjoner')] class extends Component
         $this->authorize('update', $transaction);
         $transaction->update(['needs_review' => ! $transaction->needs_review]);
     }
+
+    public function editSpread(int $id): void
+    {
+        $transaction = Auth::user()->transactions()->findOrFail($id);
+        $this->authorize('update', $transaction);
+
+        $this->spreadId = $transaction->id;
+        $this->spreadDaily = (string) $transaction->budget_spread_daily;
+        $this->spreadStart = ($transaction->budget_spread_start ?? $transaction->booked_on)->toDateString();
+        $this->resetValidation(['spreadDaily', 'spreadStart']);
+    }
+
+    public function saveSpread(): void
+    {
+        $transaction = Auth::user()->transactions()->findOrFail($this->spreadId);
+        $this->authorize('update', $transaction);
+
+        $validated = $this->validate([
+            'spreadDaily' => ['required', 'numeric', 'min:0.01', 'max:1000000'],
+            'spreadStart' => ['required', 'date_format:Y-m-d'],
+        ]);
+
+        $transaction->update([
+            'budget_spread_daily' => number_format((float) $validated['spreadDaily'], 2, '.', ''),
+            'budget_spread_start' => $validated['spreadStart'],
+        ]);
+
+        $this->cancelSpread();
+    }
+
+    public function removeSpread(int $id): void
+    {
+        $transaction = Auth::user()->transactions()->findOrFail($id);
+        $this->authorize('update', $transaction);
+        $transaction->update(['budget_spread_daily' => null, 'budget_spread_start' => null]);
+
+        $this->cancelSpread();
+    }
+
+    public function cancelSpread(): void
+    {
+        $this->spreadId = null;
+        $this->reset('spreadDaily', 'spreadStart');
+        $this->resetValidation(['spreadDaily', 'spreadStart']);
+    }
 }; ?>
 
 <div class="mx-auto flex w-full max-w-2xl flex-col gap-6 py-4">
@@ -150,6 +201,17 @@ new #[Title('Transaksjoner')] class extends Component
                 @if ($transaction->note)
                     <flux:text class="mt-1 text-sm">{{ $transaction->note }}</flux:text>
                 @endif
+                @php($spread = $transaction->budgetSpread())
+                @if ($spread)
+                    <flux:text class="mt-1 text-xs" data-test="transaction-spread">
+                        {{ __('Utjevnet i matbudsjettet: :daily kr per dag fra :from til og med :to (:days).', [
+                            'daily' => number_format($spread->dailyCents / 100, 2, ',', ' '),
+                            'from' => \Carbon\CarbonImmutable::parse($spread->startsOn)->format('d.m.Y'),
+                            'to' => \Carbon\CarbonImmutable::parse($spread->endsOn())->format('d.m.Y'),
+                            'days' => trans_choice(':count dag|:count dager', $spread->days()),
+                        ]) }}
+                    </flux:text>
+                @endif
                 <div class="mt-3 flex flex-wrap gap-2">
                     @if ($transaction->needs_review)
                         <span class="text-xs font-medium text-amber-700 dark:text-amber-300">{{ __('Må vurderes') }}</span>
@@ -163,7 +225,30 @@ new #[Title('Transaksjoner')] class extends Component
                     <flux:button size="sm" variant="subtle" wire:click="toggleReview({{ $transaction->id }})">
                         {{ $transaction->needs_review ? __('Vurdert') : __('Må vurderes') }}
                     </flux:button>
+                    @if ($spreadId !== $transaction->id)
+                        <flux:button size="sm" variant="subtle" wire:click="editSpread({{ $transaction->id }})">
+                            {{ $spread ? __('Endre utjevning') : __('Utjevn i matbudsjettet') }}
+                        </flux:button>
+                    @endif
                 </div>
+                @if ($spreadId === $transaction->id)
+                    <form wire:submit="saveSpread" class="mt-3 space-y-3 border-t border-zinc-200 pt-3 dark:border-zinc-700" wire:key="spread-form-{{ $transaction->id }}">
+                        <flux:text class="text-xs">
+                            {{ __('Kjøpet står på kjøpsdatoen med hele beløpet. I matbudsjettet teller det med dette beløpet hver dag fra startdatoen, og resten den siste dagen.') }}
+                        </flux:text>
+                        <div class="grid grid-cols-2 gap-3">
+                            <flux:input wire:model="spreadDaily" type="number" step="0.01" min="0.01" size="sm" :label="__('Beløp per dag (kr)')" required />
+                            <flux:input wire:model="spreadStart" type="date" size="sm" :label="__('Fra og med')" required />
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <flux:button type="submit" size="sm" variant="primary">{{ __('Lagre utjevning') }}</flux:button>
+                            @if ($spread)
+                                <flux:button type="button" size="sm" variant="subtle" wire:click="removeSpread({{ $transaction->id }})">{{ __('Fjern utjevning') }}</flux:button>
+                            @endif
+                            <flux:button type="button" size="sm" variant="subtle" wire:click="cancelSpread">{{ __('Avbryt') }}</flux:button>
+                        </div>
+                    </form>
+                @endif
             </div>
         @empty
             <flux:text>{{ __('Ingen transaksjoner matcher filtrene.') }}</flux:text>

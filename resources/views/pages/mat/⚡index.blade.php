@@ -254,6 +254,11 @@ new #[Title('Matbudsjett')] class extends Component
                             @endif
                         </p>
                     </div>
+                    @if ((float) $day['spread'] != 0)
+                        <p class="text-xs tabular-nums opacity-80" data-test="food-day-spread">
+                            {{ __('Herav :amount kr fra utjevnede kjøp', ['amount' => $this->kroner($day['spread'])]) }}
+                        </p>
+                    @endif
                     @if ((float) $day['addition'] > 0)
                         <p class="text-xs text-emerald-700 tabular-nums dark:text-emerald-300" data-test="food-day-addition">
                             {{ __('+ :amount kr i tillegg', ['amount' => $this->kroner($day['addition'])]) }}
@@ -263,6 +268,36 @@ new #[Title('Matbudsjett')] class extends Component
             @endforeach
         </div>
     </div>
+
+    @if ($this->status['spread_purchases'] !== [])
+        <div class="space-y-2">
+            <flux:heading size="sm">{{ __('Utjevnede kjøp') }}</flux:heading>
+            <flux:text class="text-sm">
+                {{ __('Kjøp som teller med et fast beløp per dag i stedet for hele beløpet på kjøpsdatoen. Den siste dagen teller resten.') }}
+            </flux:text>
+            <div class="space-y-2">
+                @foreach ($this->status['spread_purchases'] as $purchase)
+                    <div class="rounded-xl border border-zinc-200 px-3 py-2 dark:border-zinc-700" wire:key="food-spread-{{ $purchase['transaction_id'] }}" data-test="food-spread">
+                        <div class="flex items-baseline justify-between gap-3">
+                            <p class="text-sm">{{ $purchase['payee'] }}</p>
+                            <p class="text-sm tabular-nums">
+                                {{ __(':amount kr per dag', ['amount' => $this->kroner($purchase['amount_per_day'])]) }}
+                            </p>
+                        </div>
+                        <flux:text class="text-xs">
+                            {{ __(':total kr fordelt :period', [
+                                'total' => $this->kroner($purchase['amount']),
+                                'period' => $this->periodLabel($purchase['starts_on'], $purchase['ends_on']),
+                            ]) }}
+                            ·
+                            {{ __(':amount kr i vinduet', ['amount' => $this->kroner($purchase['amount_in_window'])]) }}
+                            ({{ trans_choice(':count dag i vinduet|:count dager i vinduet', $purchase['days_in_window']) }})
+                        </flux:text>
+                    </div>
+                @endforeach
+            </div>
+        </div>
+    @endif
 
     <x-reserved-bank-rows :rows="$this->reserved" />
 
@@ -284,6 +319,9 @@ new #[Title('Matbudsjett')] class extends Component
                                 'from' => $this->dayLabel($step['drops']),
                                 'left' => $this->kroner($step['remaining_if_no_new_spending']),
                             ]) }}
+                            @if ((float) $step['spread'] != 0)
+                                {{ __('Utjevnede kjøp teller :amount kr den dagen og er trukket fra.', ['amount' => $this->kroner($step['spread'])]) }}
+                            @endif
                             @if ($step['effective_amount'] !== $this->status['effective_amount'])
                                 {{ __('Grensen er da :limit kr.', ['limit' => $this->kroner($step['effective_amount'])]) }}
                             @endif
