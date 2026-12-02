@@ -30,7 +30,7 @@ Migrasjonene er portable (ingen SQLite-spesifikke kolonner), så samme skjema kj
 
 ## SpareBank 1
 
-Innstillinger → **Bank** (`/settings/bank`) kobler til SpareBank 1 med OAuth og BankID. Transaksjoner hentes med `php artisan sparebank1:sync`, som også kjører hver sjette time. Matreglene kjøres på nye rader. På en rad som finnes fra før oppdaterer synken bare det banken melder (beløp, dato, status, brukersted og bankens id-er). Kategori, underkategori, notat, betalingsmåte, `exclude_from_budget` og `needs_review` blir stående slik de er satt. Unntaket er en delt rad der banken endrer beløpet: den får `needs_review` igjen, fordi delene ikke lenger summerer til beløpet. Klient-ID og hemmelighet kommer fra `SPAREBANK1_CLIENT_ID` og `SPAREBANK1_CLIENT_SECRET` og skal ikke committes. Tokens lagres kryptert per bruker.
+Innstillinger → **Bank** (`/settings/bank`) kobler til SpareBank 1 med OAuth og BankID. Transaksjoner hentes med `php artisan sparebank1:sync`, som også kjører hver sjette time. Matreglene kjøres på nye rader. På en rad som finnes fra før oppdaterer synken bare det banken melder (beløp, dato, status, brukersted og bankens id-er). Kategori, underkategori, notat, betalingsmåte, `exclude_from_budget`, `needs_review` og utjevningen i matbudsjettet blir stående slik de er satt. Unntaket er en delt rad der banken endrer beløpet: den får `needs_review` igjen, fordi delene ikke lenger summerer til beløpet. Klient-ID og hemmelighet kommer fra `SPAREBANK1_CLIENT_ID` og `SPAREBANK1_CLIENT_SECRET` og skal ikke committes. Tokens lagres kryptert per bruker.
 
 ### Reserverte rader
 
@@ -74,6 +74,42 @@ Et tillegg gir `amount_per_day` kroner ekstra for hver dag fra og med `starts_on
 | `DELETE` | `/api/food-budget/additions/{id}` | Sletter tillegget. |
 
 Datoer skrives som `ÅÅÅÅ-MM-DD`, `ends_on` kan ikke være før `starts_on`, og `amount_per_day` må være minst 0,01.
+
+### Utjevning av enkeltkjøp
+
+Et stort kjøp kan telle litt hver dag i matbudsjettet i stedet for hele beløpet på kjøpsdatoen. Transaksjonen står uendret i regnskapet: `booked_on`, `amount` og kategori er som før, og månedsoversikten teller hele beløpet på kjøpsdatoen. Bare matbudsjettet regner annerledes.
+
+En transaksjon er utjevnet når den har begge disse feltene:
+
+| Felt | Format | Betyr |
+| --- | --- | --- |
+| `budget_spread_daily` | Tall, minst 0,01. Lagres med to desimaler, og svaret gir det som tekst, for eksempel `"6.00"`. | Kroner som teller per dag. |
+| `budget_spread_start` | `ÅÅÅÅ-MM-DD`, en kalenderdag i Europe/Oslo. | Første dag som teller. |
+
+Kjøpet teller `budget_spread_daily` hver dag fra og med `budget_spread_start`, og resten den siste dagen. Med denne kroppen i `PATCH /api/transactions/{id}` teller et kjøp på 455,90 kr 6,00 kr per dag i 75 dager og 5,90 kr den 76. dagen, 23. mai:
+
+```json
+{"budget_spread_daily": "6.00", "budget_spread_start": "2026-03-09"}
+```
+
+Svaret har også `budget_spread_end`, den siste dagen som teller. Feltet er regnet ut og kan ikke settes. Det er `null` uten utjevning.
+
+- Feltene settes sammen. Sendes bare det ene i en `PATCH`, brukes den lagrede verdien for det andre, og mangler den, svarer API-et 422. Send begge som `null` for å fjerne utjevningen. `POST /api/transactions` tar imot de samme feltene.
+- Dager etter i dag teller ikke ennå, og dager som har falt ut av vinduet, teller ikke lenger. Startdatoen kan være før eller etter `booked_on`.
+- Er `budget_spread_daily` like stort som eller større enn beløpet, teller hele beløpet på startdatoen. Et negativt beløp fordeles på samme måte, med minus foran.
+- Utjevningen avgjør når beløpet teller, ikke om det teller. En rad utenfor matbudsjettet teller fortsatt ikke, og en rad som venter på vurdering, står i `pending_review` med dagsbeløpene sine.
+- Delingslinjer er egne transaksjoner og utjevnes hver for seg, med `PATCH` på linjen eller med de to feltene på en linje i `POST /api/transactions/{id}/split`. Et nytt kall til `/split` erstatter linjene, så feltene må sendes med igjen. En delt transaksjon kan ikke utjevnes selv (422), og utjevningen på en transaksjon fjernes når den deles.
+- Banksynken lar feltene stå. Endrer banken beløpet, følger fordelingen det nye beløpet.
+
+I `GET /api/food-budget` er dagsbeløpene med i `spent`, `remaining_today` og `days[].spent`. I tillegg viser svaret:
+
+| Felt | Betyr |
+| --- | --- |
+| `days[].spread` | Delen av `days[].spent` som kommer fra utjevnede kjøp. |
+| `spread_purchases` | Utjevnede kjøp med minst én dag i dagens vindu: `transaction_id`, `payee`, `booked_on`, `amount`, `amount_per_day`, `starts_on`, `ends_on`, `days_in_window` og `amount_in_window`. |
+| `rolloff[].spread` | Det utjevnede kjøp teller den dagen. Beløpet er trukket fra i `remaining_if_no_new_spending`. |
+
+I appen settes utjevningen fra transaksjonslisten med «Utjevn i matbudsjettet».
 
 ## Utvikling
 
