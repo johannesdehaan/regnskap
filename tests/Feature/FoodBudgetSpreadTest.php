@@ -487,23 +487,23 @@ test('the api sets, changes and removes the spreading with patch, and the food b
         ->assertJsonPath('budget_spread_end', '2026-05-24');
 
     $this->withToken($token)
-        ->patchJson('/api/transactions/'.$purchase->id, ['budget_spread_daily' => '7.5'])
+        ->patchJson('/api/transactions/'.$purchase->id, ['budget_spread_daily' => '8.5'])
         ->assertOk()
-        ->assertJsonPath('budget_spread_daily', '7.50')
+        ->assertJsonPath('budget_spread_daily', '8.50')
         ->assertJsonPath('budget_spread_start', '2026-03-10')
-        ->assertJsonPath('budget_spread_end', '2026-05-09');
+        ->assertJsonPath('budget_spread_end', '2026-05-02');
 
     $this->withToken($token)
         ->getJson('/api/food-budget')
         ->assertOk()
-        ->assertJsonPath('spent', '7.50');
+        ->assertJsonPath('spent', '8.50');
 
     $this->withToken($token)
         ->patchJson('/api/transactions/'.$purchase->id, ['budget_spread_daily' => null])
         ->assertUnprocessable()
         ->assertJsonValidationErrors(['budget_spread_daily']);
 
-    expect($purchase->fresh()->budget_spread_daily)->toBe('7.50');
+    expect($purchase->fresh()->budget_spread_daily)->toBe('8.50');
 
     $this->withToken($token)
         ->patchJson('/api/transactions/'.$purchase->id, [
