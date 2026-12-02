@@ -14,7 +14,8 @@ class SplitTransaction
      * to the original. Either part may be negative, for a discount or a
      * redeemed store bonus, but neither may be zero. Existing children are
      * replaced. The parent stays, with needs_review cleared, so the inbox
-     * moves on (see Transaction).
+     * moves on (see Transaction). The food budget counts the split through
+     * its children, so the parent's spreading is removed.
      */
     public function __invoke(Transaction $parent, string $firstAmount, Category $first, Category $second): void
     {
@@ -57,6 +58,8 @@ class SplitTransaction
             ]);
 
             $parent->needs_review = false;
+            $parent->budget_spread_daily = null;
+            $parent->budget_spread_start = null;
             $parent->save();
         });
     }

@@ -215,8 +215,9 @@ test('transaction payloads keep their fields and add the account number', functi
 
     expect(array_keys($rows[0]))->toEqualCanonicalizing([
         ...array_keys($bankRow->fresh()->toArray()),
+        'budget_spread_end',
         'account_display_number',
-    ])->and(collect($rows[0])->except('account_display_number')->all())->toEqual($bankRow->fresh()->toArray());
+    ])->and(collect($rows[0])->except(['budget_spread_end', 'account_display_number'])->all())->toEqual($bankRow->fresh()->toArray());
 
     $this->withToken($token)
         ->postJson('/api/transactions/'.$bankRow->id.'/split', [
