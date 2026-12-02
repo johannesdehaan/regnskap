@@ -829,6 +829,52 @@ test('a later sync updates the bank fields on a booked row and keeps manual edit
     ]],
 ]);
 
+test('a later sync keeps the food budget spreading, and the schedule follows the bank amount', function () {
+    $user = connectedUserWithCard();
+    $token = $user->createToken('test')->plainTextToken;
+
+    fakeSparebank1(transactions: [cardPurchase()]);
+
+    $this->withToken($token)
+        ->postJson('/api/sparebank1/sync')
+        ->assertOk()
+        ->assertJsonPath('imported', 1);
+
+    $row = $user->transactions()->sole();
+
+    $this->withToken($token)
+        ->patchJson('/api/transactions/'.$row->id, [
+            'category' => 'Dagligvarer',
+            'needs_review' => false,
+            'budget_spread_daily' => '50.00',
+            'budget_spread_start' => '2026-11-11',
+        ])
+        ->assertOk()
+        ->assertJsonPath('budget_spread_end', '2026-11-17');
+
+    $this->withToken($token)
+        ->postJson('/api/sparebank1/sync')
+        ->assertOk()
+        ->assertJsonPath('skipped', 1);
+
+    expect($row->refresh()->budget_spread_daily)->toBe('50.00')
+        ->and($row->budget_spread_start->toDateString())->toBe('2026-11-11');
+
+    fakeSparebank1(transactions: [cardPurchase(['id' => 'card-rotated', 'amount' => -352.5])]);
+
+    $this->withToken($token)
+        ->postJson('/api/sparebank1/sync')
+        ->assertOk()
+        ->assertJsonPath('updated', 1);
+
+    expect($row->refresh()->amount)->toBe('352.50')
+        ->and($row->budget_spread_daily)->toBe('50.00')
+        ->and($row->budget_spread_start->toDateString())->toBe('2026-11-11')
+        ->and($row->budgetSpread()->endsOn())->toBe('2026-11-18')
+        ->and($row->budgetSpread()->centsOn('2026-11-17'))->toBe(5000)
+        ->and($row->budgetSpread()->centsOn('2026-11-18'))->toBe(250);
+});
+
 test('a later sync does not move a hand-categorized transfer back outside the budget', function () {
     $user = connectedUser();
     $user->bankConnection->accounts()->where('external_key', 'use-1')->update(['sync_enabled' => true]);
