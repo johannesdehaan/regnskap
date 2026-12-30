@@ -7,9 +7,10 @@ use App\Enums\Subcategory;
 use App\Models\FoodBudgetAddition;
 use App\Models\Transaction;
 use App\Models\User;
+use App\Support\BudgetSpread;
 use App\Support\NonFoodMovement;
 use Carbon\CarbonImmutable;
-use Illuminate\Support\Collection;
+use Illuminate\Database\Eloquent\Builder;
 
 class BuildFoodBudget
 {
@@ -25,6 +26,11 @@ class BuildFoodBudget
      * pending_total and remaining_today_including_pending, and moves no
      * other number.
      *
+     * A row counts in full on its booked_on date. A row that is spread (see
+     * BudgetSpread) counts day by day from its start date instead, wherever
+     * booked_on is. Its days after today count nothing yet, and they are
+     * known in advance, so the roll-off subtracts them as they come.
+     *
      * @return array{
      *     timezone: string,
      *     today: string,
@@ -39,8 +45,9 @@ class BuildFoodBudget
      *     pending_total: string,
      *     remaining_today_including_pending: string,
      *     additions: list<array{id: int, label: string, starts_on: string, ends_on: string, amount_per_day: string, days_in_window: int, amount_in_window: string}>,
-     *     days: list<array{date: string, spent: string, pending_review: string, addition: string}>,
-     *     rolloff: list<array{date: string, drops: string, frees: string, additions_total: string, effective_amount: string, remaining_if_no_new_spending: string}>
+     *     spread_purchases: list<array{transaction_id: int, payee: string, booked_on: string, amount: string, amount_per_day: string, starts_on: string, ends_on: string, days_in_window: int, amount_in_window: string}>,
+     *     days: list<array{date: string, spent: string, spread: string, pending_review: string, addition: string}>,
+     *     rolloff: list<array{date: string, drops: string, frees: string, spread: string, additions_total: string, effective_amount: string, remaining_if_no_new_spending: string}>
      * }
      */
     public function __invoke(User $user, ?CarbonImmutable $now = null): array
@@ -49,12 +56,29 @@ class BuildFoodBudget
         $window = max(1, (int) ($user->food_budget_window_days ?: 7));
         $baseCents = $this->cents((string) ($user->food_budget_amount ?: '1400.00'));
         $start = $today->subDays($window - 1);
+        $lastRolloff = $today->addDays($window);
+
+        $windowDates = [];
+        $rolloffDates = [];
+
+        for ($offset = 0; $offset < $window; $offset++) {
+            $windowDates[] = $start->addDays($offset)->toDateString();
+            $rolloffDates[] = $today->addDays($offset + 1)->toDateString();
+        }
 
         $transactions = $user->transactions()
             ->excludingSplitParents()
             ->excludingReserved()
-            ->whereDate('booked_on', '>=', $start->toDateString())
-            ->whereDate('booked_on', '<=', $today->toDateString())
+            ->where(function (Builder $rows) use ($start, $today, $lastRolloff): void {
+                $rows->where(function (Builder $booked) use ($start, $today): void {
+                    $booked->whereDate('booked_on', '>=', $start->toDateString())
+                        ->whereDate('booked_on', '<=', $today->toDateString());
+                })->orWhere(function (Builder $spread) use ($lastRolloff): void {
+                    $spread->whereNotNull('budget_spread_daily')
+                        ->whereDate('budget_spread_start', '<=', $lastRolloff->toDateString());
+                });
+            })
+            ->orderBy('id')
             ->get();
 
         $reservedCents = 0;
@@ -67,12 +91,52 @@ class BuildFoodBudget
             $reservedCents += abs($this->cents((string) $row->amount));
         }
 
-        /** @var Collection<string, Collection<int, Transaction>> $byDate */
-        $byDate = $transactions->groupBy(
-            fn (Transaction $transaction): string => $transaction->booked_on->toDateString(),
-        );
+        $bookedByDate = array_fill_keys($windowDates, 0);
+        $pendingByDate = array_fill_keys($windowDates, 0);
+        $spreadByDate = array_fill_keys([...$windowDates, ...$rolloffDates], 0);
+        $spreadPurchases = [];
 
-        $additions = $this->additions($user, $start, $today->addDays($window));
+        foreach ($transactions as $transaction) {
+            $counts = $this->counts($user, $transaction);
+
+            if (! $counts && ! $this->isPending($user, $transaction)) {
+                continue;
+            }
+
+            $spread = $transaction->budgetSpread();
+
+            if (! $spread instanceof BudgetSpread) {
+                $date = $transaction->booked_on->toDateString();
+
+                if (! array_key_exists($date, $bookedByDate)) {
+                    continue;
+                }
+
+                if ($counts) {
+                    $bookedByDate[$date] += $this->cents((string) $transaction->amount);
+                } else {
+                    $pendingByDate[$date] += $this->cents((string) $transaction->amount);
+                }
+
+                continue;
+            }
+
+            if (! $counts) {
+                foreach ($windowDates as $date) {
+                    $pendingByDate[$date] += $spread->centsOn($date);
+                }
+
+                continue;
+            }
+
+            foreach (array_keys($spreadByDate) as $date) {
+                $spreadByDate[$date] += $spread->centsOn($date);
+            }
+
+            $spreadPurchases[] = ['transaction' => $transaction, 'spread' => $spread];
+        }
+
+        $additions = $this->additions($user, $start, $lastRolloff);
 
         $days = [];
         $spentCents = 0;
@@ -81,31 +145,20 @@ class BuildFoodBudget
         $spentByDate = [];
         $additionByDate = [];
 
-        for ($offset = 0; $offset < $window; $offset++) {
-            $date = $start->addDays($offset)->toDateString();
-            $rows = $byDate->get($date, collect());
-            $daySpent = 0;
-            $dayPending = 0;
-
-            foreach ($rows as $transaction) {
-                if ($this->counts($user, $transaction)) {
-                    $daySpent += $this->cents((string) $transaction->amount);
-                } elseif ($this->isPending($user, $transaction)) {
-                    $dayPending += $this->cents((string) $transaction->amount);
-                }
-            }
-
+        foreach ($windowDates as $date) {
+            $daySpent = $bookedByDate[$date] + $spreadByDate[$date];
             $dayAddition = $this->additionOn($additions, $date);
 
             $spentByDate[$date] = $daySpent;
             $additionByDate[$date] = $dayAddition;
             $spentCents += $daySpent;
-            $pendingCents += $dayPending;
+            $pendingCents += $pendingByDate[$date];
             $additionsCents += $dayAddition;
             $days[] = [
                 'date' => $date,
                 'spent' => $this->fromCents($daySpent),
-                'pending_review' => $this->fromCents($dayPending),
+                'spread' => $this->fromCents($spreadByDate[$date]),
+                'pending_review' => $this->fromCents($pendingByDate[$date]),
                 'addition' => $this->fromCents($dayAddition),
             ];
         }
@@ -114,21 +167,23 @@ class BuildFoodBudget
         $remainingCents = $effectiveCents - $spentCents;
         $rolloff = [];
         $freed = 0;
+        $entered = 0;
         $windowAdditions = $additionsCents;
 
-        for ($step = 1; $step <= $window; $step++) {
-            $date = $today->addDays($step)->toDateString();
-            $drops = $today->subDays($window - $step)->toDateString();
-            $frees = $spentByDate[$drops] ?? 0;
+        foreach ($rolloffDates as $index => $date) {
+            $drops = $windowDates[$index];
+            $frees = $spentByDate[$drops];
             $freed += $frees;
-            $windowAdditions += $this->additionOn($additions, $date) - ($additionByDate[$drops] ?? 0);
+            $entered += $spreadByDate[$date];
+            $windowAdditions += $this->additionOn($additions, $date) - $additionByDate[$drops];
             $rolloff[] = [
                 'date' => $date,
                 'drops' => $drops,
                 'frees' => $this->fromCents($frees),
+                'spread' => $this->fromCents($spreadByDate[$date]),
                 'additions_total' => $this->fromCents($windowAdditions),
                 'effective_amount' => $this->fromCents($baseCents + $windowAdditions),
-                'remaining_if_no_new_spending' => $this->fromCents($baseCents + $windowAdditions - $spentCents + $freed),
+                'remaining_if_no_new_spending' => $this->fromCents($baseCents + $windowAdditions - $spentCents + $freed - $entered),
             ];
         }
 
@@ -145,7 +200,8 @@ class BuildFoodBudget
             'pending_review' => $this->fromCents($pendingCents),
             'pending_total' => $this->fromCents($reservedCents),
             'remaining_today_including_pending' => $this->fromCents($remainingCents - $reservedCents),
-            'additions' => $this->additionBreakdown($additions, array_keys($additionByDate)),
+            'additions' => $this->additionBreakdown($additions, $windowDates),
+            'spread_purchases' => $this->spreadBreakdown($spreadPurchases, $windowDates),
             'days' => $days,
             'rolloff' => $rolloff,
         ];
@@ -221,6 +277,43 @@ class BuildFoodBudget
                 'amount_in_window' => $this->fromCents($daysInWindow * $addition['cents']),
             ];
         }
+
+        return $breakdown;
+    }
+
+    /**
+     * The spread purchases that have at least one day in today's window,
+     * earliest start first.
+     *
+     * @param  list<array{transaction: Transaction, spread: BudgetSpread}>  $purchases
+     * @param  list<string>  $windowDates
+     * @return list<array{transaction_id: int, payee: string, booked_on: string, amount: string, amount_per_day: string, starts_on: string, ends_on: string, days_in_window: int, amount_in_window: string}>
+     */
+    private function spreadBreakdown(array $purchases, array $windowDates): array
+    {
+        $breakdown = [];
+
+        foreach ($purchases as ['transaction' => $transaction, 'spread' => $spread]) {
+            $inWindow = array_filter(array_map($spread->centsOn(...), $windowDates));
+
+            if ($inWindow === []) {
+                continue;
+            }
+
+            $breakdown[] = [
+                'transaction_id' => $transaction->id,
+                'payee' => $transaction->payee,
+                'booked_on' => $transaction->booked_on->toDateString(),
+                'amount' => $this->fromCents($spread->totalCents),
+                'amount_per_day' => $this->fromCents($spread->dailyCents),
+                'starts_on' => $spread->startsOn,
+                'ends_on' => $spread->endsOn(),
+                'days_in_window' => count($inWindow),
+                'amount_in_window' => $this->fromCents(array_sum($inWindow)),
+            ];
+        }
+
+        usort($breakdown, fn (array $a, array $b): int => [$a['starts_on'], $a['transaction_id']] <=> [$b['starts_on'], $b['transaction_id']]);
 
         return $breakdown;
     }

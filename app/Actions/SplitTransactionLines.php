@@ -18,7 +18,10 @@ class SplitTransactionLines
      * Children stay free of bank identifiers so SpareBank 1 dedupe keeps
      * matching the parent row.
      *
-     * @param  list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null}>  $lines
+     * The food budget counts a split through its lines, so each line carries
+     * its own spreading, and the parent's is removed.
+     *
+     * @param  list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null, budget_spread_daily: string|null, budget_spread_start: string|null}>  $lines
      */
     public function replace(Transaction $parent, array $lines): Transaction
     {
@@ -40,10 +43,14 @@ class SplitTransactionLines
                     'note' => $line['note'],
                     'needs_review' => false,
                     'exclude_from_budget' => false,
+                    'budget_spread_daily' => $line['budget_spread_daily'],
+                    'budget_spread_start' => $line['budget_spread_start'],
                 ]);
             }
 
             $locked->needs_review = false;
+            $locked->budget_spread_daily = null;
+            $locked->budget_spread_start = null;
             $locked->save();
 
             return $this->withChildren($locked);
@@ -82,8 +89,8 @@ class SplitTransactionLines
     }
 
     /**
-     * @param  list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null}>  $lines
-     * @return list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null}>
+     * @param  list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null, budget_spread_daily: string|null, budget_spread_start: string|null}>  $lines
+     * @return list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null, budget_spread_daily: string|null, budget_spread_start: string|null}>
      */
     private function normalize(Transaction $parent, array $lines): array
     {
@@ -119,6 +126,8 @@ class SplitTransactionLines
                 'subcategory' => $subcategory,
                 'amount' => $this->fromCents($cents),
                 'note' => $line['note'],
+                'budget_spread_daily' => $line['budget_spread_daily'],
+                'budget_spread_start' => $line['budget_spread_start'],
             ];
         }
 

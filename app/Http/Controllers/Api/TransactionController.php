@@ -20,6 +20,10 @@ use Illuminate\Validation\ValidationException;
 
 class TransactionController extends Controller
 {
+    private const SPREAD_DAILY_RULES = ['nullable', 'numeric', 'min:0.01', 'max:1000000'];
+
+    private const SPREAD_START_RULES = ['nullable', 'date_format:Y-m-d'];
+
     public function index(Request $request): JsonResponse
     {
         $this->authorize('viewAny', Transaction::class);
@@ -91,8 +95,14 @@ class TransactionController extends Controller
             'note' => ['nullable', 'string'],
             'needs_review' => ['sometimes', 'boolean'],
             'exclude_from_budget' => ['sometimes', 'boolean'],
+            'budget_spread_daily' => self::SPREAD_DAILY_RULES,
+            'budget_spread_start' => self::SPREAD_START_RULES,
         ]);
 
+        $validated = [...$validated, ...$this->spread(
+            $validated['budget_spread_daily'] ?? null,
+            $validated['budget_spread_start'] ?? null,
+        )];
         $validated['amount'] = number_format(abs((float) $validated['amount']), 2, '.', '');
         $explicitCategory = filled($validated['category'] ?? null);
         $validated['category'] = $explicitCategory
@@ -145,7 +155,28 @@ class TransactionController extends Controller
             'note' => ['sometimes', 'nullable', 'string'],
             'needs_review' => ['sometimes', 'boolean'],
             'exclude_from_budget' => ['sometimes', 'boolean'],
+            'budget_spread_daily' => ['sometimes', ...self::SPREAD_DAILY_RULES],
+            'budget_spread_start' => ['sometimes', ...self::SPREAD_START_RULES],
         ]);
+
+        if (array_key_exists('budget_spread_daily', $validated) || array_key_exists('budget_spread_start', $validated)) {
+            $spread = $this->spread(
+                array_key_exists('budget_spread_daily', $validated)
+                    ? $validated['budget_spread_daily']
+                    : $transaction->budget_spread_daily,
+                array_key_exists('budget_spread_start', $validated)
+                    ? $validated['budget_spread_start']
+                    : $transaction->budget_spread_start?->toDateString(),
+            );
+
+            if ($spread['budget_spread_daily'] !== null && $transaction->children()->exists()) {
+                throw ValidationException::withMessages([
+                    'budget_spread_daily' => 'Transaksjonen er delt. Sett utjevningen på delingslinjene.',
+                ]);
+            }
+
+            $validated = [...$validated, ...$spread];
+        }
 
         if (array_key_exists('category', $validated)) {
             $validated['category'] = filled($validated['category'])
@@ -211,6 +242,8 @@ class TransactionController extends Controller
             'lines.*.subcategory' => ['nullable', Rule::enum(Subcategory::class)],
             'lines.*.amount' => ['required', 'numeric'],
             'lines.*.note' => ['nullable', 'string'],
+            'lines.*.budget_spread_daily' => self::SPREAD_DAILY_RULES,
+            'lines.*.budget_spread_start' => self::SPREAD_START_RULES,
         ]);
 
         $parent = $lines->replace($transaction, $this->splitLines($validated['lines']));
@@ -226,15 +259,17 @@ class TransactionController extends Controller
     }
 
     /**
-     * The stored fields, and account_display_number: the number of the
-     * account the row belongs to, when the bank sync knows it. Split lines
-     * are included when they are loaded.
+     * The stored fields, and two that are worked out. account_display_number
+     * is the number of the account the row belongs to, when the bank sync
+     * knows it. budget_spread_end is the last day a spread row counts in the
+     * food budget. Split lines are included when they are loaded.
      *
      * @return array<string, mixed>
      */
     private function payload(Transaction $transaction, AccountNumbers $numbers): array
     {
         $payload = $transaction->attributesToArray();
+        $payload['budget_spread_end'] = $transaction->budgetSpread()?->endsOn();
         $payload['account_display_number'] = $numbers->forTransaction($transaction);
 
         if ($transaction->relationLoaded('children')) {
@@ -262,14 +297,38 @@ class TransactionController extends Controller
     }
 
     /**
+     * A row is spread in the food budget when it has both the daily amount
+     * and the start date, and not spread when it has neither.
+     *
+     * @return array{budget_spread_daily: string|null, budget_spread_start: string|null}
+     */
+    private function spread(mixed $daily, mixed $start, string $prefix = ''): array
+    {
+        if (filled($daily) !== filled($start)) {
+            throw ValidationException::withMessages([
+                $prefix.(filled($daily) ? 'budget_spread_start' : 'budget_spread_daily') => 'Daglig beløp og startdato for utjevning må settes sammen. Send begge som null for å fjerne utjevningen.',
+            ]);
+        }
+
+        if (! is_numeric($daily) || ! is_string($start)) {
+            return ['budget_spread_daily' => null, 'budget_spread_start' => null];
+        }
+
+        return [
+            'budget_spread_daily' => number_format((float) $daily, 2, '.', ''),
+            'budget_spread_start' => $start,
+        ];
+    }
+
+    /**
      * @param  list<array<string, mixed>>  $lines
-     * @return list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null}>
+     * @return list<array{category: Category, subcategory: Subcategory|null, amount: string, note: string|null, budget_spread_daily: string|null, budget_spread_start: string|null}>
      */
     private function splitLines(array $lines): array
     {
         $parsed = [];
 
-        foreach ($lines as $line) {
+        foreach ($lines as $index => $line) {
             $category = Category::from((string) $line['category']);
             $subcategory = filled($line['subcategory'] ?? null)
                 ? Subcategory::from((string) $line['subcategory'])
@@ -282,6 +341,11 @@ class TransactionController extends Controller
                 'subcategory' => $subcategory,
                 'amount' => is_string($amount) ? $amount : (string) $amount,
                 'note' => is_string($note) && $note !== '' ? $note : null,
+                ...$this->spread(
+                    $line['budget_spread_daily'] ?? null,
+                    $line['budget_spread_start'] ?? null,
+                    "lines.$index.",
+                ),
             ];
         }
 
